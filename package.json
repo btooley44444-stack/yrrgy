@@ -1,0 +1,17 @@
+{
+  "name": "forge-bot",
+  "version": "1.0.0",
+  "description": "Forge — Discord server cloner, screenshot-to-server AI builder, templates and management suite",
+  "main": "bot.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning bot.js"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "^0.1.80",
+    "discord.js": "^14.28.1"
+  }
+}
