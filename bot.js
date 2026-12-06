@@ -12,8 +12,12 @@
  * Required Discord setup: enable the SERVER MEMBERS and MESSAGE CONTENT privileged intents
  * (Developer Portal → Bot), invite with Administrator, and drag the bot's role to the top.
  *
- * Env: DISCORD_TOKEN (required), ANTHROPIC_API_KEY (screenshot AI), DATA_DIR (default ./data),
- *      PORT (health check, default 8080) — see CONFIG below for the rest.
+ * Env: DISCORD_TOKEN (required), DATA_DIR (default ./data), PORT (health check, default 8080).
+ * Screenshot AI (pick one, set VISION_PROVIDER accordingly — default "anthropic"):
+ *      VISION_PROVIDER=anthropic + ANTHROPIC_API_KEY   (console.anthropic.com)
+ *      VISION_PROVIDER=openai    + OPENAI_API_KEY      (platform.openai.com)
+ *      VISION_PROVIDER=gemini    + GEMINI_API_KEY      (aistudio.google.com — has a free tier)
+ * See CONFIG below for the rest (model overrides, base URLs, etc).
  */
 'use strict';
 
@@ -41,6 +45,9 @@ const CONFIG = {
   openaiKey: env('OPENAI_API_KEY'),
   openaiModel: env('OPENAI_MODEL', 'gpt-4o'),
   openaiBase: env('OPENAI_BASE_URL', 'https://api.openai.com/v1'),
+  geminiKey: env('GEMINI_API_KEY'),
+  geminiModel: env('GEMINI_MODEL', 'gemini-2.0-flash'),
+  geminiBase: env('GEMINI_BASE_URL', 'https://generativelanguage.googleapis.com/v1beta'),
   devGuildIds: env('DEV_GUILD_IDS').split(',').map((s) => s.trim()).filter((s) => /^\d+$/.test(s)),
   syncCommands: !['0', 'false', 'no', 'off'].includes(env('SYNC_COMMANDS', 'true').toLowerCase()),
   maxScreenshots: parseInt(env('MAX_SCREENSHOTS', '10'), 10) || 10,
@@ -49,10 +56,14 @@ const CONFIG = {
   port: parseInt(env('PORT', '8080'), 10) || 8080,
   logLevel: env('LOG_LEVEL', 'info').toLowerCase(),
 };
-CONFIG.visionConfigured = () => (CONFIG.visionProvider === 'openai' ? !!CONFIG.openaiKey : !!CONFIG.anthropicKey);
+CONFIG.visionConfigured = () => {
+  if (CONFIG.visionProvider === 'openai') return !!CONFIG.openaiKey;
+  if (CONFIG.visionProvider === 'gemini') return !!CONFIG.geminiKey;
+  return !!CONFIG.anthropicKey;
+};
 
 // ============================================================================ LOGGING
-const SECRETS = () => [CONFIG.token, CONFIG.anthropicKey, CONFIG.openaiKey].filter((s) => s && s.length >= 8);
+const SECRETS = () => [CONFIG.token, CONFIG.anthropicKey, CONFIG.openaiKey, CONFIG.geminiKey].filter((s) => s && s.length >= 8);
 const TOKEN_RE = /[MN][A-Za-z\d_-]{23,25}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,40}/g;
 function redact(text) {
   let out = String(text);
@@ -1127,8 +1138,13 @@ async function visionPost(url, headers, payload) {
   }
   throw new VisionError(`The vision API is unavailable right now (${last}). Try again shortly.`);
 }
+function visionKeyEnvName() {
+  if (CONFIG.visionProvider === 'openai') return 'OPENAI_API_KEY';
+  if (CONFIG.visionProvider === 'gemini') return 'GEMINI_API_KEY';
+  return 'ANTHROPIC_API_KEY';
+}
 async function analyzeImage(image, mediaType, index, total) {
-  if (!CONFIG.visionConfigured()) throw new VisionError(`Screenshot recognition isn't configured. The bot owner must set \`${CONFIG.visionProvider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY'}\`.`);
+  if (!CONFIG.visionConfigured()) throw new VisionError(`Screenshot recognition isn't configured. The bot owner must set \`${visionKeyEnvName()}\`.`);
   const prompt = `Transcribe this Discord screenshot (${index} of ${total}). Preserve every character exactly, including emojis, symbols and fancy Unicode fonts. Respond with the JSON object only.`;
   const b64 = Buffer.from(image).toString('base64');
   if (CONFIG.visionProvider === 'openai') {
@@ -1138,6 +1154,16 @@ async function analyzeImage(image, mediaType, index, total) {
         messages: [{ role: 'system', content: VISION_SYSTEM }, { role: 'user', content: [{ type: 'text', text: prompt },
           { type: 'image_url', image_url: { url: `data:${mediaType};base64,${b64}`, detail: 'high' } }] }] });
     return extractJson(data.choices?.[0]?.message?.content || '');
+  }
+  if (CONFIG.visionProvider === 'gemini') {
+    const url = `${CONFIG.geminiBase.replace(/\/$/, '')}/models/${CONFIG.geminiModel}:generateContent?key=${CONFIG.geminiKey}`;
+    const data = await visionPost(url, { 'Content-Type': 'application/json' },
+      { system_instruction: { parts: [{ text: VISION_SYSTEM }] },
+        contents: [{ role: 'user', parts: [{ text: prompt }, { inline_data: { mime_type: mediaType, data: b64 } }] }],
+        generationConfig: { temperature: 0, maxOutputTokens: 8000, responseMimeType: 'application/json' } });
+    const text = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+    if (!text) throw new VisionError('The vision model returned an empty response.');
+    return extractJson(text);
   }
   const data = await visionPost(`${CONFIG.anthropicBase.replace(/\/$/, '')}/v1/messages`,
     { 'x-api-key': CONFIG.anthropicKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
